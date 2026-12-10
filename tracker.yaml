@@ -1,0 +1,14 @@
+# BoT-SORT ajustado a jugadores pequenos y borrosos de transmision de TV.
+# Umbrales bajos: en paneos rapidos la confianza cae a 0.15-0.3 y el default (0.25) no crea tracks.
+tracker_type: botsort
+track_high_thresh: 0.15
+track_low_thresh: 0.05
+new_track_thresh: 0.15
+track_buffer: 60 # 2 s de memoria para recuperar ID tras oclusion o blur
+match_thresh: 0.9
+fuse_score: True
+gmc_method: sparseOptFlow
+proximity_thresh: 0.5
+appearance_thresh: 0.8
+with_reid: False
+model: auto
