@@ -4,7 +4,7 @@ Convierte una transmisión de fútbol en un playbook: detecta y sigue a cada jug
 
 Hecho con modelos YOLO open source (Ultralytics), tracking BoT-SORT y OpenCV.
 
-**Demo en vivo:** https://football-playbook-eight.vercel.app (Barcelona 1-2 Real Madrid, 25 oct 2026). La página está en `web/`.
+**Demo en vivo:** https://football-playbook-eight.vercel.app (Barcelona 1-2 Real Madrid, 25 oct 2026). La página está en `web/` y se publica con `vercel deploy --prod` desde esa carpeta, subiendo el `clasico_tracking.mp4` local. El repo no guarda video (`*.mp4` está en `.gitignore`), así que un deploy conectado a GitHub saldría sin video: genera el MP4 con `playbook.py` y cópialo a `web/` antes de desplegar.
 
 ## Qué hace
 
