@@ -4,6 +4,8 @@ Convierte una transmisión de fútbol en un playbook: detecta y sigue a cada jug
 
 Hecho con modelos YOLO open source (Ultralytics), tracking BoT-SORT y OpenCV.
 
+**Demo en vivo:** https://football-playbook-eight.vercel.app (Barcelona 1-2 Real Madrid, 25 oct 2026). La página está en `web/`.
+
 ## Qué hace
 
 1. **Detecta** jugadores y balón en cada frame (YOLO11, clases COCO).
