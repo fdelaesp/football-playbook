@@ -52,7 +52,11 @@ function load(json, videoUrl) {
   data = json;
   // aplana tomas: cada frame sabe a que toma pertenece (la camara se reinicia en cada corte)
   flat = [];
-  data.segments.forEach((seg, s) => seg.frames.forEach(rows => flat.push({ s, aspect: seg.aspect || 1.7, rows })));
+  data.segments.forEach((seg, s) => {
+    const off = Math.round((seg.start_s || 0) * data.fps);
+    seg.frames.forEach((rows, j) => { flat[off + j] = { s, aspect: seg.aspect || 1.7, rows }; });
+  });
+  for (let k = 0; k < flat.length; k++) flat[k] ??= flat[k - 1] ?? { s: 0, aspect: 1.7, rows: [] };
   $("scrub").max = flat.length - 1;
   if (videoUrl) { video.src = videoUrl; video.parentElement.hidden = false; }
   else video.parentElement.hidden = true;
