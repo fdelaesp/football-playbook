@@ -25,6 +25,7 @@ import numpy as np
 PERSON, BALL = 0, 32  # clases COCO
 BALL_BGR = (0, 230, 255)
 TAIL_SECONDS = 2.5  # largo del rastro dibujado sobre el video
+BALL_TAIL_SECONDS = 1.5
 
 
 def green_mask(bgr):
@@ -121,14 +122,60 @@ def track_clip(cap, n_frames, crop, model, imgsz, conf):
             if color is not None:
                 colors[tid].append(color)
             dets.append((tid, PERSON, (x1, y1, x2, y2), warp(to_ref, *foot), float(box.conf)))
-        balls = [d for d in dets if d[1] == BALL]
-        if len(balls) > 1:  # un solo balon: el de mayor confianza
-            best = max(balls, key=lambda d: d[4])
-            dets = [d for d in dets if d[1] != BALL] + [best]
-        frames.append(dets)
+        frames.append(dets)  # todos los candidatos a balon: clean_ball elige uno
         refs.append(to_ref.copy())
         prev_gray, prev_grass = gray, green_mask(frame)
     return frames, colors, refs, False
+
+
+def clean_ball(frames, fps):
+    """Un balon por frame, con trayectoria continua (en coordenadas de referencia).
+
+    YOLO confunde el balon con cosas fijas (punto de penalti, publicidad, guantes) y el
+    punto saltaba entre ambos. Tres filtros: quita detecciones que no se mueven en toda la
+    toma, sigue al candidato mas cercano al ultimo balon aceptado, borra destellos sueltos.
+    Luego rellena huecos cortos para que el rastro sea continuo.
+    """
+    cand = [[d for d in f if d[1] == BALL] for f in frames]
+    # 1) estaticos: en una ventana de +-1.5 s, >= 6 detecciones a < 20 px de esta que abarcan >= 1 s.
+    # Ventana local porque la referencia deriva con los paneos; YOLO ve el punto de penalti a ratos,
+    # asi que cuenta apariciones dispersas, no frames seguidos.
+    # ponytail: un balon parado > 1 s (falta, saque) tambien cae aqui; el rastro se corta ese rato
+    win = int(1.5 * fps)
+
+    def still(i, p):
+        js = [j for j in range(max(0, i - win), min(len(cand), i + win + 1))
+              if any(abs(d[3][0] - p[0]) + abs(d[3][1] - p[1]) < 20 for d in cand[j])]
+        return len(js) >= 6 and js[-1] - js[0] >= fps
+    cand = [[d for d in f if not still(i, d[3])] for i, f in enumerate(cand)]
+    # 2) continuidad: candidato mas cercano al ultimo aceptado, si cabe en lo que un balon recorre
+    chosen, last, last_i = [None] * len(frames), None, -10 ** 9
+    for i, f in enumerate(cand):
+        if not f:
+            continue
+        gap = i - last_i
+        if last is not None and gap <= fps:
+            d = min(f, key=lambda d: np.hypot(d[3][0] - last[0], d[3][1] - last[1]))
+            if np.hypot(d[3][0] - last[0], d[3][1] - last[1]) > 40 + 30 * gap:  # ~30 px/frame = tiro fuerte
+                continue
+        else:  # perdido > 1 s: retoma con el mas confiable
+            d = max(f, key=lambda d: d[4])
+        chosen[i], last, last_i = d, d[3], i
+    # 3) destellos: aceptado sin otro aceptado a +-4 frames
+    idx = [i for i, d in enumerate(chosen) if d]
+    for k, i in enumerate(idx):
+        near = (k > 0 and i - idx[k - 1] <= 4) or (k + 1 < len(idx) and idx[k + 1] - i <= 4)
+        if not near:
+            chosen[i] = None
+    # 4) relleno lineal de huecos <= 0.4 s
+    idx = [i for i, d in enumerate(chosen) if d]
+    for a, b in zip(idx, idx[1:]):
+        if 1 < b - a <= int(0.4 * fps):
+            pa, pb = np.array(chosen[a][3]), np.array(chosen[b][3])
+            for i in range(a + 1, b):
+                t = (i - a) / (b - a)
+                chosen[i] = (-1, BALL, None, tuple(pa + t * (pb - pa)), 0.0)
+    return [[d for d in f if d[1] != BALL] + ([chosen[i]] if chosen[i] else []) for i, f in enumerate(frames)]
 
 
 def assign_teams(colors, min_len):
@@ -184,9 +231,9 @@ def render_segment(cap, frames, refs, teams, crop, fps, writer):
         inv = np.linalg.inv(refs[i])
         ball = next((d for d in dets if d[1] == BALL), None)
         players = [d for d in dets if d[0] in teams]
-        carrier = None
+        carrier, ball_xy = None, warp(inv, *ball[3]) if ball else None  # balon interpolado no tiene caja
         if ball and players:
-            bx, by = (ball[2][0] + ball[2][2]) / 2, ball[2][3]
+            bx, by = ball_xy
             carrier = min(players, key=lambda d: (d[2][0] + d[2][2] - 2 * bx) ** 2 / 4 + (d[2][3] - by) ** 2)[0]
         rows = []
         for d in players + ([ball] if ball else []):
@@ -203,24 +250,31 @@ def render_segment(cap, frames, refs, teams, crop, fps, writer):
         # rastros en coordenadas de la imagen ACTUAL: se quedan pegados al cesped aunque la camara gire
         overlay = frame.copy()
         for key, dq in tails.items():
-            img_pts = [warp(inv, *p) for p in dq]
-            draw_tail(overlay, img_pts, BALL_BGR if key == "ball" else teams[key], 2 if key == "ball" else 5)
+            if key != "ball":
+                draw_tail(overlay, [warp(inv, *p) for p in dq], teams[key], 8)
         frame = cv2.addWeighted(overlay, 0.8, frame, 0.2, 0)
+        if "ball" in tails:  # balon encima de todo, opaco y con borde oscuro: se lee sobre cesped y camisetas
+            bpts = [warp(inv, *p) for p in list(tails["ball"])[-int(BALL_TAIL_SECONDS * fps):]]
+            draw_tail(frame, bpts, (0, 0, 0), 12)
+            draw_tail(frame, bpts, BALL_BGR, 8)
         for tid, cls, (x1, y1, x2, y2), _, _ in players:
             color = teams[tid]
-            rx = max((x2 - x1) // 2, 8)
-            cv2.ellipse(frame, ((x1 + x2) // 2, y2), (rx, rx // 3), 0, -45, 235, color, 2, cv2.LINE_AA)
+            rx = max((x2 - x1) // 2 + 6, 16)
+            cv2.ellipse(frame, ((x1 + x2) // 2, y2), (rx, rx // 3), 0, -45, 235, color, 4, cv2.LINE_AA)
             if tid == carrier:
-                cv2.ellipse(frame, ((x1 + x2) // 2, y2), (rx + 6, rx // 3 + 3), 0, 0, 360, BALL_BGR, 2, cv2.LINE_AA)
+                cv2.ellipse(frame, ((x1 + x2) // 2, y2), (rx + 8, rx // 3 + 4), 0, 0, 360, BALL_BGR, 4, cv2.LINE_AA)
             label = str(disp[tid])
-            cv2.putText(frame, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA)
-            cv2.putText(frame, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.putText(frame, label, (x1 - 4, y1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 5, cv2.LINE_AA)
+            cv2.putText(frame, label, (x1 - 4, y1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
         if ball:
-            x1, y1, x2, y2 = ball[2]
-            cv2.circle(frame, ((x1 + x2) // 2, (y1 + y2) // 2), 9, BALL_BGR, 2, cv2.LINE_AA)
+            c = tuple(map(int, ball_xy))
+            cv2.circle(frame, c, 18, (0, 0, 0), 7, cv2.LINE_AA)
+            cv2.circle(frame, c, 18, BALL_BGR, 4, cv2.LINE_AA)
 
-        # minimapa abajo a la derecha: puntos que se mueven con su rastro
-        mw, mh, pad = w // 4, h // 4, 14
+        # minimapa abajo a la derecha: ~40% del ancho, alto segun la forma de la zona jugada
+        pad = 18
+        mw = int(w * 0.4)
+        mh = min(int(h * 0.42), int((mw - 2 * pad) * span[1] / span[0]) + 2 * pad)
         mm = np.full((mh, mw, 3), (60, 130, 60), np.uint8)
         scale = min((mw - 2 * pad) / span[0], (mh - 2 * pad) / span[1])
 
@@ -230,10 +284,11 @@ def render_segment(cap, frames, refs, teams, crop, fps, writer):
         for key, dq in tails.items():
             color = BALL_BGR if key == "ball" else teams[key]
             mp = [to_mm(p) for p in dq]
-            draw_tail(mm, mp, color, 2)
+            draw_tail(mm, mp, color, 5 if key == "ball" else 3)
             cx, cy = map(int, mp[-1])
-            cv2.circle(mm, (cx, cy), 3 if key == "ball" else 5, color, -1, cv2.LINE_AA)
-            cv2.circle(mm, (cx, cy), 3 if key == "ball" else 5, (0, 0, 0), 1, cv2.LINE_AA)
+            r = 6 if key == "ball" else 7
+            cv2.circle(mm, (cx, cy), r, color, -1, cv2.LINE_AA)
+            cv2.circle(mm, (cx, cy), r, (0, 0, 0), 2 if key == "ball" else 1, cv2.LINE_AA)
         cv2.rectangle(mm, (0, 0), (mw - 1, mh - 1), (255, 255, 255), 2)
         frame[h - mh - 16:h - 16, w - mw - 16:w - 16] = mm
         writer.write(frame)
@@ -261,6 +316,12 @@ def selftest():
     teams = assign_teams({1: [np.array([200, 128, 128])] * 5, 2: [np.array([205, 128, 128])] * 5,
                           3: [np.array([40, 160, 150])] * 5}, 5)
     assert teams[1] == teams[2] != teams[3], teams
+    # balon real cruza en x; falso fijo en (500, 500) con mas confianza y un destello suelto
+    frames = [[(-1, BALL, None, (100 + 10 * i, 300), 0.3), (-1, BALL, None, (500, 500), 0.9)] for i in range(100)]
+    frames[50] = [(-1, BALL, None, (900, 50), 0.9)]
+    frames[60] = []  # hueco corto: se rellena
+    out = [next(d[3] for d in f if d[1] == BALL) for f in clean_ball(frames, 25)]
+    assert all(p[1] == 300 for p in out) and len(out) == 100, out
     print("selftest OK")
 
 
@@ -297,6 +358,7 @@ def main():
         frames, colors, refs, cut = track_clip(cap, total - pos, crop, model, args.imgsz, args.conf)
         if not frames:
             break
+        frames = clean_ball(frames, fps)
         teams = assign_teams(colors, min_len=max(5, int(fps // 2)))  # ignora tracks de < 0.5 s
         cap.set(cv2.CAP_PROP_POS_FRAMES, start + pos)
         if writer is None:
